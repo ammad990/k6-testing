@@ -1,0 +1,166 @@
+name: k6
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Target base URL"
+        type: choice
+        required: true
+        options:
+          - https://staging.arproactive.com
+          - https://staging.preview.arpdev.org
+        default: https://staging.arproactive.com
+      scripts:
+        description: "Comma or newline separated list of k6 scripts under workflows-k6/ (e.g. test.js,load.js)"
+        type: string
+        required: true
+        default: "test.js"
+      trend_stats:
+        description: "Prometheus RW trend stats (comma list). Leave empty to use default p(99). Example: p(95),p(99),min,max"
+        type: string
+        required: false
+        default: "p(95),p(99),min,max"
+
+permissions:
+  contents: read
+
+jobs:
+  run-k6:
+    name: Run k6 scripts
+    runs-on: tests-runner
+    env:
+      BASE_URL: ${{ inputs.url }}
+      RESULTS_DIR: results-k6
+      K6_IMAGE: grafana/k6:latest
+      K6_PROMETHEUS_RW_INSECURE_SKIP_TLS_VERIFY: "false"
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Docker
+        uses: docker/setup-docker-action@v4
+
+      - name: Derive Prometheus Remote-Write URL
+        id: prom
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${BASE_URL}" in
+            https://staging.arproactive.com)
+              RW_BASE="https://prometheus.arpcluster.com:9091"
+              ;;
+            https://staging.preview.arpdev.org/)
+              RW_BASE="https://prometheus.arpworkflows.com:9091"
+              find ./k6/ -type f -exec sed -i 's|staging\.arproactive\.com|staging.preview.arpdev.org|g' {} +
+              ;;
+            *)
+              echo "Unsupported BASE_URL: ${BASE_URL}" >&2
+              exit 1
+              ;;
+          esac
+          # Prometheus RW receivers use /api/v1/write
+          RW_URL="${RW_BASE}/api/v1/write"
+          echo "server_url=${RW_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare script list
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' "${{ inputs.scripts }}" \
+            | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sed '/^$/d' > .k6_scripts.txt
+          test -s .k6_scripts.txt || { echo "No scripts provided."; exit 1; }
+          mkdir -p "$RESULTS_DIR"
+          chmod 0777 "$RESULTS_DIR"
+          echo "Normalized scripts:"; nl -ba .k6_scripts.txt
+
+      - name: Run k6 scripts
+        id: run
+        shell: bash
+        env:
+          K6_PROMETHEUS_RW_SERVER_URL: ${{ steps.prom.outputs.server_url }}
+          K6_PROMETHEUS_RW_TREND_STATS: ${{ inputs.trend_stats }}
+        run: |
+          set -euo pipefail
+          failures=0
+          ls -la k6
+
+          while IFS= read -r SCRIPT; do
+            SCRIPT_PATH="k6/${SCRIPT}"
+            if [[ ! -f "$SCRIPT_PATH" ]]; then
+              echo "::error file=${SCRIPT_PATH},title=Missing k6 script::${SCRIPT_PATH} not found."
+              failures=$((failures+1))
+              continue
+            fi
+
+            SAFE_NAME="$(echo "$SCRIPT" | tr '/' '_' )"
+            JSON_OUT="${RESULTS_DIR}/${SAFE_NAME%.js}.json"
+            TESTID="gh_${GITHUB_RUN_ID}_${SAFE_NAME}"
+
+            echo "---------------------------------------------"
+            echo "Running: ${SCRIPT_PATH}"
+            echo "Base URL: ${BASE_URL}"
+            echo "RW Endpoint: ${K6_PROMETHEUS_RW_SERVER_URL}"
+            echo "JSON Out: ${JSON_OUT}"
+            echo "TestID tag: ${TESTID}"
+            echo "---------------------------------------------"
+
+            set +e
+            docker run --rm \
+              -v "$PWD:/work" -w /work \
+              -e BASE_URL="${BASE_URL}" \
+              -e K6_PROMETHEUS_RW_SERVER_URL \
+              -e K6_PROMETHEUS_RW_TREND_STATS \
+              -e K6_PROMETHEUS_RW_INSECURE_SKIP_TLS_VERIFY \
+              "$K6_IMAGE" run \
+                -e BASE_URL="${BASE_URL}" \
+                --tag testid="${TESTID}" \
+                -o experimental-prometheus-rw \
+                --out json="${JSON_OUT}" \
+                "${SCRIPT_PATH}"
+            rc=$?
+            set -e
+
+            if [[ $rc -ne 0 ]]; then
+              echo "::error title=k6 failed::${SCRIPT} exited with code ${rc}."
+              failures=$((failures+1))
+            else
+              echo "k6 script ${SCRIPT} passed."
+            fi
+          done < .k6_scripts.txt
+
+          echo "failures=$failures" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## k6 Run Summary"
+            echo ""
+            echo "- Target URL: \`${BASE_URL}\`"
+            echo "- Prometheus RW: \`${K6_PROMETHEUS_RW_SERVER_URL}\`"
+            echo "- Results dir: \`${RESULTS_DIR}\`"
+            echo "- Scripts:"; sed 's/^/- /' .k6_scripts.txt
+            if [[ -n "${K6_PROMETHEUS_RW_TREND_STATS}" ]]; then
+              echo "- RW Trend stats: \`${K6_PROMETHEUS_RW_TREND_STATS}\`"
+            else
+              echo "- RW Trend stats: default (p(99))"
+            fi
+            echo ""
+            if [[ $failures -gt 0 ]]; then
+              echo "**Failures:** ${failures}"
+            else
+              echo "**All scripts passed.**"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ $failures -gt 0 ]]; then
+            exit 1
+          fi
+
+      - name: Upload JSON results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-results
+          path: results-k6/*.json
+          if-no-files-found: warn
